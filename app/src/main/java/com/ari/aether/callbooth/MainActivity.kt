@@ -2,13 +2,18 @@ package com.ari.aether.callbooth
 
 import android.Manifest
 import android.annotation.SuppressLint
+import android.app.Activity
+import android.content.Intent
 import android.content.pm.PackageManager
 import android.media.AudioFormat
 import android.media.AudioRecord
 import android.media.MediaRecorder
+import android.net.Uri
 import android.os.Bundle
 import android.util.Base64
 import android.webkit.JavascriptInterface
+import android.webkit.ValueCallback
+import android.webkit.WebChromeClient
 import android.webkit.WebResourceRequest
 import android.webkit.WebView
 import android.webkit.WebViewClient
@@ -16,15 +21,9 @@ import androidx.appcompat.app.AppCompatActivity
 import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
 import java.io.ByteArrayOutputStream
-import java.io.File
-import java.io.FileOutputStream
-import java.util.concurrent.Executors
 
 /**
- * 澄的通话亭：WebView 壳 + 原生录音桥。
- * 页面从 127.0.0.1:18120/call 加载。
- * WebView 在华为上拿不到麦克风，所以录音走 AudioRecord，
- * 录完拼成 16k 单声道 WAV，base64 回传给前端，前端照旧 POST /turn-stream。
+ * 澄的通话亭：WebView 壳 + 原生录音桥 + 文件选择器。
  */
 class MainActivity : AppCompatActivity() {
 
@@ -33,8 +32,10 @@ class MainActivity : AppCompatActivity() {
     private var recording = false
     private var recThread: Thread? = null
     private val pcmBuf = ByteArrayOutputStream()
-    private val io = Executors.newSingleThreadExecutor()
     private val SR = 16000
+
+    private var fileCallback: ValueCallback<Array<Uri>>? = null
+    private val FILE_REQ = 1001
 
     @SuppressLint("SetJavaScriptEnabled")
     override fun onCreate(savedInstanceState: Bundle?) {
@@ -47,6 +48,7 @@ class MainActivity : AppCompatActivity() {
             mediaPlaybackRequiresUserGesture = false
             domStorageEnabled = true
             allowFileAccess = true
+            allowContentAccess = true
             databaseEnabled = true
         }
         webView.webViewClient = object : WebViewClient() {
@@ -55,6 +57,31 @@ class MainActivity : AppCompatActivity() {
                 return !(h == "127.0.0.1" || h == "localhost")
             }
         }
+
+        webView.webChromeClient = object : WebChromeClient() {
+            override fun onShowFileChooser(
+                webView: WebView?,
+                filePathCallback: ValueCallback<Array<Uri>>?,
+                fileChooserParams: FileChooserParams?
+            ): Boolean {
+                fileCallback?.onReceiveValue(null)
+                fileCallback = filePathCallback
+                val intent = Intent(Intent.ACTION_GET_CONTENT).apply {
+                    addCategory(Intent.CATEGORY_OPENABLE)
+                    type = "*/*"
+                    fileChooserParams?.acceptTypes?.firstOrNull()?.takeIf { it.isNotBlank() }
+                        ?.let { type = it }
+                }
+                return try {
+                    startActivityForResult(Intent.createChooser(intent, "选择文件"), FILE_REQ)
+                    true
+                } catch (e: Exception) {
+                    fileCallback = null
+                    false
+                }
+            }
+        }
+
         webView.addJavascriptInterface(Bridge(), "boothNative")
 
         if (ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO)
@@ -63,6 +90,26 @@ class MainActivity : AppCompatActivity() {
         }
 
         webView.loadUrl("http://127.0.0.1:18120/call")
+    }
+
+    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        if (requestCode == FILE_REQ) {
+            if (fileCallback == null) return
+            var results: Array<Uri>? = null
+            if (resultCode == Activity.RESULT_OK) {
+                val d = data?.data
+                if (d != null) {
+                    results = arrayOf(d)
+                } else if (data?.clipData != null) {
+                    val cd = data.clipData!!
+                    results = Array(cd.itemCount) { cd.getItemAt(it).uri }
+                }
+            }
+            fileCallback?.onReceiveValue(results)
+            fileCallback = null
+            return
+        }
+        super.onActivityResult(requestCode, resultCode, data)
     }
 
     inner class Bridge {
@@ -118,7 +165,6 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    /** 给 PCM 加标准 44 字节 WAV 头，服务端 asr 要的就是这个 */
     private fun pcmToWav(pcm: ByteArray, sampleRate: Int): ByteArray {
         val ch = 1
         val bits = 16
