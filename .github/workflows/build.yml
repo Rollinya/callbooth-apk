@@ -29,10 +29,9 @@ jobs:
         id: build
         run: |
           set -o pipefail
-          gradle assembleDebug --stacktrace --warning-mode=all 2>&1 | tee build.log
+          gradle assembleDebug 2>&1 | tee build.log
 
-      # 编译失败时把编译器原话贴成 annotation，
-      # 省得到处翻日志（Actions 的 job log 接口要 admin 权限，拿不到）
+      # 编译失败时把编译器原话贴成 annotation（job log 接口要 admin 权限，拿不到）
       - name: Report compile errors
         if: failure()
         run: |
@@ -43,7 +42,7 @@ jobs:
               done
           fi
 
-      # 同时把日志的关键部分提交回仓库，方便直接读原文
+      # 同时把日志尾部提交回仓库，方便直接读原文
       - name: Commit build log
         if: failure()
         run: |
