@@ -32,11 +32,6 @@ import java.net.URL
 
 /**
  * 澄的通话亭：WebView 壳 + 原生录音桥 + 文件选择器 + 来电横幅。
- *
- * 来电横幅为什么放在原生层：
- *   WebView 里只能弹页面内的东西，她切到别的应用就看不到了。
- *   横幅要盖在整个应用内容之上、并且在后台也能出现，所以在 Activity 里
- *   叠一个 FrameLayout 层 + 系统通知渠道兜底。
  */
 class MainActivity : AppCompatActivity() {
 
@@ -53,7 +48,6 @@ class MainActivity : AppCompatActivity() {
     private val FILE_REQ = 1001
     private val PERM_REQ = 1002
 
-    // 来电轮询
     private val ui = Handler(Looper.getMainLooper())
     private var polling = false
     private var lastRingId: String? = null
@@ -122,7 +116,7 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    // ── 来电轮询：我主动打给她时，服务端 /incoming 会亮 ────────────
+    /** 轮询 /incoming：我主动打给她时服务端会亮。 */
     private fun startRingPolling() {
         polling = true
         ui.postDelayed(object : Runnable {
@@ -136,6 +130,10 @@ class MainActivity : AppCompatActivity() {
                         if (ringing && id.isNotEmpty() && id != lastRingId) {
                             lastRingId = id
                             ui.post { showBanner(js.optString("greeting", "")) }
+                        } else if (!ringing && lastRingId != null) {
+                            // 服务端那边撤了（被打断/超时），横幅也收掉
+                            lastRingId = null
+                            ui.post { dismissBanner() }
                         }
                     }
                 }.start()
@@ -145,7 +143,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun showBanner(greeting: String) {
-        if (banner != null) return      // 已经在响了，别叠两个
+        if (banner != null) return
         banner = CallBanner.show(
             host = rootBox,
             avatarUrl = "/icon.png",
@@ -153,7 +151,9 @@ class MainActivity : AppCompatActivity() {
             subtitle = if (greeting.isNotBlank()) greeting else "语音来电",
             onAccept = {
                 CallBanner.remove(rootBox, banner); banner = null
-                webView.loadUrl("http://127.0.0.1:18120/call?answer=1")
+                // 用 auto=1：前端认这个参数，会自动接通，
+                // 而且不清 incoming，后端才能判定这通是「我打给她的」
+                webView.loadUrl("http://127.0.0.1:18120/call?auto=1")
             },
             onDecline = {
                 CallBanner.remove(rootBox, banner); banner = null
@@ -216,7 +216,6 @@ class MainActivity : AppCompatActivity() {
         @JavascriptInterface
         fun isReady(): Boolean = true
 
-        /** 前端可以主动叫出横幅（比如页面内检测到来电） */
         @JavascriptInterface
         fun showIncoming(name: String, sub: String) {
             ui.post { showBanner(sub) }
@@ -315,7 +314,6 @@ class MainActivity : AppCompatActivity() {
     ) {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults)
         if (requestCode == PERM_REQ) {
-            // 授权后刷新一次，让 getUserMedia / 录音桥重新就绪
             webView.reload()
         }
     }
