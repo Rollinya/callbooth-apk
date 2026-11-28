@@ -1,0 +1,69 @@
+<?xml version="1.0" encoding="utf-8"?>
+<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    android:layout_width="match_parent"
+    android:layout_height="wrap_content"
+    android:orientation="vertical"
+    android:background="#F7FFFFFF"
+    android:paddingStart="14dp"
+    android:paddingEnd="14dp"
+    android:paddingTop="10dp"
+    android:paddingBottom="10dp"
+    android:elevation="12dp">
+
+    <LinearLayout
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:orientation="horizontal"
+        android:gravity="center_vertical">
+
+        <ImageView
+            android:id="avatar"
+            android:layout_width="44dp"
+            android:layout_height="44dp"
+            android:scaleType="centerCrop"
+            android:contentDescription="avatar" />
+
+        <LinearLayout
+            android:layout_width="0dp"
+            android:layout_height="wrap_content"
+            android:layout_weight="1"
+            android:layout_marginStart="12dp"
+            android:orientation="vertical">
+
+            <TextView
+                android:id="callerName"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:text="澄"
+                android:textSize="16sp"
+                android:textStyle="bold"
+                android:textColor="#111111" />
+
+            <TextView
+                android:id="callerSub"
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="2dp"
+                android:text="语音来电"
+                android:textSize="12sp"
+                android:textColor="#8A8A8E" />
+        </LinearLayout>
+
+        <ImageButton
+            android:id="btnDecline"
+            android:layout_width="44dp"
+            android:layout_height="44dp"
+            android:background="@drawable/bg_call_btn_red"
+            android:src="@drawable/ic_call_end"
+            android:contentDescription="挂断" />
+
+        <ImageButton
+            android:id="btnAccept"
+            android:layout_width="44dp"
+            android:layout_height="44dp"
+            android:layout_marginStart="10dp"
+            android:background="@drawable/bg_call_btn_green"
+            android:src="@drawable/ic_call"
+            android:contentDescription="接听" />
+    </LinearLayout>
+</LinearLayout>
