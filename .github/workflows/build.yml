@@ -5,6 +5,9 @@ on:
     branches: [main]
   workflow_dispatch:
 
+permissions:
+  contents: write
+
 jobs:
   build:
     runs-on: ubuntu-latest
@@ -23,9 +26,37 @@ jobs:
           gradle-version: 8.9
 
       - name: Build debug APK
-        run: gradle assembleDebug
+        id: build
+        run: |
+          set -o pipefail
+          gradle assembleDebug --stacktrace --warning-mode=all 2>&1 | tee build.log
+
+      # 编译失败时把编译器原话贴成 annotation，
+      # 省得到处翻日志（Actions 的 job log 接口要 admin 权限，拿不到）
+      - name: Report compile errors
+        if: failure()
+        run: |
+          if [ -s build.log ]; then
+            grep -nE "^(e|w): |error:|FAILURE:|Execution failed|Caused by:|> Task .* FAILED" build.log \
+              | head -60 | while IFS= read -r line; do
+                echo "::error::$line"
+              done
+          fi
+
+      # 同时把日志的关键部分提交回仓库，方便直接读原文
+      - name: Commit build log
+        if: failure()
+        run: |
+          set +e
+          { echo "### build.log (tail)"; echo '```'; tail -300 build.log; echo '```'; } > BUILD_LOG.md
+          git config user.name "ci-bot"
+          git config user.email "ci@localhost"
+          git add BUILD_LOG.md
+          git commit -m "ci: build log [skip ci]"
+          git push
 
       - name: Upload APK
+        if: success()
         uses: actions/upload-artifact@v4
         with:
           name: callbooth-debug
