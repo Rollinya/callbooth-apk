@@ -9,25 +9,40 @@ import android.media.AudioFormat
 import android.media.AudioRecord
 import android.media.MediaRecorder
 import android.net.Uri
+import android.os.Build
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
 import android.util.Base64
+import android.view.View
 import android.webkit.JavascriptInterface
 import android.webkit.ValueCallback
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceRequest
 import android.webkit.WebView
 import android.webkit.WebViewClient
+import android.widget.FrameLayout
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
+import org.json.JSONObject
 import java.io.ByteArrayOutputStream
+import java.net.HttpURLConnection
+import java.net.URL
 
 /**
- * 澄的通话亭：WebView 壳 + 原生录音桥 + 文件选择器。
+ * 澄的通话亭：WebView 壳 + 原生录音桥 + 文件选择器 + 来电横幅。
+ *
+ * 来电横幅为什么放在原生层：
+ *   WebView 里只能弹页面内的东西，她切到别的应用就看不到了。
+ *   横幅要盖在整个应用内容之上、并且在后台也能出现，所以在 Activity 里
+ *   叠一个 FrameLayout 层 + 系统通知渠道兜底。
  */
 class MainActivity : AppCompatActivity() {
 
     private lateinit var webView: WebView
+    private lateinit var rootBox: FrameLayout
+    private var banner: View? = null
     private var audioRecord: AudioRecord? = null
     private var recording = false
     private var recThread: Thread? = null
@@ -36,11 +51,18 @@ class MainActivity : AppCompatActivity() {
 
     private var fileCallback: ValueCallback<Array<Uri>>? = null
     private val FILE_REQ = 1001
+    private val PERM_REQ = 1002
+
+    // 来电轮询
+    private val ui = Handler(Looper.getMainLooper())
+    private var polling = false
+    private var lastRingId: String? = null
 
     @SuppressLint("SetJavaScriptEnabled")
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         setContentView(R.layout.activity_main)
+        rootBox = findViewById(R.id.rootBox)
         webView = findViewById(R.id.web)
 
         webView.settings.apply {
@@ -83,13 +105,91 @@ class MainActivity : AppCompatActivity() {
         }
 
         webView.addJavascriptInterface(Bridge(), "boothNative")
-
-        if (ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO)
-            != PackageManager.PERMISSION_GRANTED) {
-            ActivityCompat.requestPermissions(this, arrayOf(Manifest.permission.RECORD_AUDIO), 1)
-        }
-
+        askPermissions()
         webView.loadUrl("http://127.0.0.1:18120/call")
+        startRingPolling()
+    }
+
+    private fun askPermissions() {
+        val need = mutableListOf<String>()
+        if (ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO)
+            != PackageManager.PERMISSION_GRANTED) need += Manifest.permission.RECORD_AUDIO
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+            ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS)
+            != PackageManager.PERMISSION_GRANTED) need += Manifest.permission.POST_NOTIFICATIONS
+        if (need.isNotEmpty()) {
+            ActivityCompat.requestPermissions(this, need.toTypedArray(), PERM_REQ)
+        }
+    }
+
+    // ── 来电轮询：我主动打给她时，服务端 /incoming 会亮 ────────────
+    private fun startRingPolling() {
+        polling = true
+        ui.postDelayed(object : Runnable {
+            override fun run() {
+                if (!polling) return
+                Thread {
+                    val js = httpGet("http://127.0.0.1:18120/incoming")
+                    if (js != null) {
+                        val ringing = js.optBoolean("ringing", false)
+                        val id = js.optString("id", "")
+                        if (ringing && id.isNotEmpty() && id != lastRingId) {
+                            lastRingId = id
+                            ui.post { showBanner(js.optString("greeting", "")) }
+                        }
+                    }
+                }.start()
+                ui.postDelayed(this, 3000)
+            }
+        }, 800)
+    }
+
+    private fun showBanner(greeting: String) {
+        if (banner != null) return      // 已经在响了，别叠两个
+        banner = CallBanner.show(
+            host = rootBox,
+            avatarUrl = "/icon.png",
+            callerName = "澄",
+            subtitle = if (greeting.isNotBlank()) greeting else "语音来电",
+            onAccept = {
+                CallBanner.remove(rootBox, banner); banner = null
+                webView.loadUrl("http://127.0.0.1:18120/call?answer=1")
+            },
+            onDecline = {
+                CallBanner.remove(rootBox, banner); banner = null
+                Thread { httpPost("http://127.0.0.1:18120/reject", "{}") }.start()
+            }
+        )
+    }
+
+    private fun dismissBanner() {
+        if (banner != null) {
+            CallBanner.remove(rootBox, banner)
+            banner = null
+        }
+    }
+
+    private fun httpGet(url: String): JSONObject? {
+        return try {
+            val conn = (URL(url).openConnection() as HttpURLConnection).apply {
+                connectTimeout = 4000; readTimeout = 4000
+            }
+            val body = conn.inputStream.bufferedReader().readText()
+            if (body.isBlank()) null else JSONObject(body)
+        } catch (_: Throwable) { null }
+    }
+
+    private fun httpPost(url: String, json: String) {
+        try {
+            val conn = (URL(url).openConnection() as HttpURLConnection).apply {
+                requestMethod = "POST"
+                connectTimeout = 4000; readTimeout = 4000
+                doOutput = true
+                setRequestProperty("Content-Type", "application/json")
+            }
+            conn.outputStream.use { it.write(json.toByteArray()) }
+            conn.inputStream.use { it.readBytes() }
+        } catch (_: Throwable) {}
     }
 
     override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
@@ -115,6 +215,17 @@ class MainActivity : AppCompatActivity() {
     inner class Bridge {
         @JavascriptInterface
         fun isReady(): Boolean = true
+
+        /** 前端可以主动叫出横幅（比如页面内检测到来电） */
+        @JavascriptInterface
+        fun showIncoming(name: String, sub: String) {
+            ui.post { showBanner(sub) }
+        }
+
+        @JavascriptInterface
+        fun hideIncoming() {
+            ui.post { dismissBanner() }
+        }
 
         @JavascriptInterface
         fun startRec(): String {
@@ -203,13 +314,14 @@ class MainActivity : AppCompatActivity() {
         requestCode: Int, permissions: Array<String>, grantResults: IntArray
     ) {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults)
-        if (requestCode == 1 && grantResults.isNotEmpty()
-            && grantResults[0] == PackageManager.PERMISSION_GRANTED) {
+        if (requestCode == PERM_REQ) {
+            // 授权后刷新一次，让 getUserMedia / 录音桥重新就绪
             webView.reload()
         }
     }
 
     override fun onDestroy() {
+        polling = false
         recording = false
         try { audioRecord?.release() } catch (_: Exception) {}
         super.onDestroy()
