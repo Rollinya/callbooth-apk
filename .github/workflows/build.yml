@@ -42,7 +42,6 @@ jobs:
               done
           fi
 
-      # 同时把日志尾部提交回仓库，方便直接读原文
       - name: Commit build log
         if: failure()
         run: |
@@ -54,9 +53,25 @@ jobs:
           git commit -m "ci: build log [skip ci]"
           git push
 
+      # 装到手机时直接从 Release 下载，不用登录 GitHub
+      - name: Rename APK
+        if: success()
+        run: cp app/build/outputs/apk/debug/app-debug.apk 澄.apk
+
       - name: Upload APK
         if: success()
         uses: actions/upload-artifact@v4
         with:
           name: callbooth-debug
-          path: app/build/outputs/apk/debug/app-debug.apk
+          path: 澄.apk
+
+      - name: Publish to Release
+        if: success()
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: build-${{ github.run_number }}
+          name: 澄 通话亭 build ${{ github.run_number }}
+          body: |
+            自动构建 · ${{ github.sha }}
+            装到手机：下载下面的 澄.apk 直接安装
+          files: 澄.apk
