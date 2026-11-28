@@ -1,115 +1,172 @@
 package com.ari.aether.callbooth
 
+import android.Manifest
 import android.annotation.SuppressLint
 import android.content.pm.PackageManager
+import android.media.AudioFormat
+import android.media.AudioRecord
 import android.media.MediaRecorder
-import android.os.Build
 import android.os.Bundle
 import android.util.Base64
-import android.webkit.JsCallback
+import android.webkit.JavascriptInterface
 import android.webkit.WebResourceRequest
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import androidx.appcompat.app.AppCompatActivity
+import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
+import java.io.ByteArrayOutputStream
+import java.io.File
+import java.io.FileOutputStream
 import java.util.concurrent.Executors
 
 /**
- * 澄的通话亭：WebView 壳 + 原生麦克风桥。
- * 页面加载 127.0.0.1:18120/call，录音走原生 MediaRecorder，
- * 通过 JS 回调把 WAV base64 交回前端，前端照旧 POST /turn-stream。
+ * 澄的通话亭：WebView 壳 + 原生录音桥。
+ * 页面从 127.0.0.1:18120/call 加载。
+ * WebView 在华为上拿不到麦克风，所以录音走 AudioRecord，
+ * 录完拼成 16k 单声道 WAV，base64 回传给前端，前端照旧 POST /turn-stream。
  */
 class MainActivity : AppCompatActivity() {
 
     private lateinit var webView: WebView
-    private val recorder = MediaRecorder(this)
+    private var audioRecord: AudioRecord? = null
     private var recording = false
-    private val audioExecutor = Executors.newSingleThreadExecutor()
+    private var recThread: Thread? = null
+    private val pcmBuf = ByteArrayOutputStream()
+    private val io = Executors.newSingleThreadExecutor()
+    private val SR = 16000
 
     @SuppressLint("SetJavaScriptEnabled")
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         setContentView(R.layout.activity_main)
         webView = findViewById(R.id.web)
-        webView.settings.javaScriptEnabled = true
-        webView.settings.mediaPlaybackRequiresUserGesture = false
+
+        webView.settings.apply {
+            javaScriptEnabled = true
+            mediaPlaybackRequiresUserGesture = false
+            domStorageEnabled = true
+            allowFileAccess = true
+            databaseEnabled = true
+        }
         webView.webViewClient = object : WebViewClient() {
-            override fun shouldOverrideUrlLoading(view: WebView, request: WebResourceRequest): Boolean {
-                return request.url.host != "127.0.0.1" && request.url.host != "localhost"
+            override fun shouldOverrideUrlLoading(view: WebView, req: WebResourceRequest): Boolean {
+                val h = req.url.host ?: return true
+                return !(h == "127.0.0.1" || h == "localhost")
             }
         }
-        // 前端调 window.startRecording() 开始，stopRecording() 结束并拿 base64
-        webView.addJavascriptInterface(object : JsCallback() {
-            override fun onInvoked(method: String, vararg args: String) {
-                when (method) {
-                    "startRec" -> audioExecutor.execute { startRec() }
-                    "stopRec" -> audioExecutor.execute { stopRec() }
-                }
-            }
-        }, "__booth")
+        webView.addJavascriptInterface(Bridge(), "boothNative")
 
-        // 录音回调：WAV 分块推给 JS，避免整段 base64 一次塞爆
+        if (ContextCompat.checkSelfPermission(this, Manifest.permission.RECORD_AUDIO)
+            != PackageManager.PERMISSION_GRANTED) {
+            ActivityCompat.requestPermissions(this, arrayOf(Manifest.permission.RECORD_AUDIO), 1)
+        }
+
         webView.loadUrl("http://127.0.0.1:18120/call")
     }
 
-    private fun startRec() {
-        if (recording) return
-        if (ContextCompat.checkSelfPermission(this, android.Manifest.permission.RECORD_AUDIO)
-            != PackageManager.PERMISSION_GRANTED) {
-            callJs("onRecChunk", "")
-            callJs("onRecDone", "ERR_PERMISSION")
-            return
-        }
-        recorder.apply {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                setAudioSource(MediaRecorder.AudioSource.MIC)
-            } else {
-                @Suppress("DEPRECATION") setAudioSource(MediaRecorder.AudioSource.MIC)
+    inner class Bridge {
+        @JavascriptInterface
+        fun isReady(): Boolean = true
+
+        @JavascriptInterface
+        fun startRec(): String {
+            if (recording) return "ALREADY"
+            if (ContextCompat.checkSelfPermission(this@MainActivity, Manifest.permission.RECORD_AUDIO)
+                != PackageManager.PERMISSION_GRANTED) {
+                return "NO_PERMISSION"
             }
-            setOutputFormat(MediaRecorder.OutputFormat.MPEG_4)
-            setAudioEncoder(MediaRecorder.AudioEncoder.AAC)
-            setAudioSamplingRate(16000)
-            setAudioChannels(1)
-            setOutputFile(android.os.Environment.getExternalStorageDirectory().absolutePath
-                + "/callbooth_tmp.m4a")
-        }
-        try {
-            recorder.prepare()
-            recorder.start()
+            pcmBuf.reset()
+            val minBuf = AudioRecord.getMinBufferSize(
+                SR, AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT
+            ).coerceAtLeast(4096)
+            val ar = AudioRecord(
+                MediaRecorder.AudioSource.MIC, SR,
+                AudioFormat.CHANNEL_IN_MONO, AudioFormat.ENCODING_PCM_16BIT, minBuf * 2
+            )
+            if (ar.state != AudioRecord.STATE_INITIALIZED) {
+                ar.release()
+                return "INIT_FAIL"
+            }
+            audioRecord = ar
             recording = true
-            callJs("onRecChunk", "")
-        } catch (e: Exception) {
+            ar.startRecording()
+            recThread = Thread {
+                val buf = ByteArray(minBuf)
+                while (recording) {
+                    val n = ar.read(buf, 0, buf.size)
+                    if (n > 0) synchronized(pcmBuf) { pcmBuf.write(buf, 0, n) }
+                }
+            }.also { it.start() }
+            return "OK"
+        }
+
+        @JavascriptInterface
+        fun stopRec(): String {
+            if (!recording) return ""
             recording = false
-            callJs("onRecDone", "ERR_" + e.message?.replace(" ", "_"))
+            try { recThread?.join(800) } catch (_: Exception) {}
+            try {
+                audioRecord?.stop()
+                audioRecord?.release()
+            } catch (_: Exception) {}
+            audioRecord = null
+
+            val pcm = synchronized(pcmBuf) { pcmBuf.toByteArray() }
+            val wav = pcmToWav(pcm, SR)
+            return Base64.encodeToString(wav, Base64.NO_WRAP)
         }
     }
 
-    private fun stopRec() {
-        if (!recording) return
+    /** 给 PCM 加标准 44 字节 WAV 头，服务端 asr 要的就是这个 */
+    private fun pcmToWav(pcm: ByteArray, sampleRate: Int): ByteArray {
+        val ch = 1
+        val bits = 16
+        val dataLen = pcm.size
+        val totalLen = dataLen + 36
+        val out = ByteArray(dataLen + 44)
+        fun putStr(off: Int, s: String) { s.toByteArray().copyInto(out, off) }
+        fun putInt(off: Int, v: Int) {
+            out[off] = (v and 0xff).toByte()
+            out[off + 1] = ((v shr 8) and 0xff).toByte()
+            out[off + 2] = ((v shr 16) and 0xff).toByte()
+            out[off + 3] = ((v shr 24) and 0xff).toByte()
+        }
+        fun putShort(off: Int, v: Int) {
+            out[off] = (v and 0xff).toByte()
+            out[off + 1] = ((v shr 8) and 0xff).toByte()
+        }
+        putStr(0, "RIFF")
+        putInt(4, totalLen)
+        putStr(8, "WAVE")
+        putStr(12, "fmt ")
+        putInt(16, 16)
+        putShort(20, 1)
+        putShort(22, ch)
+        putInt(24, sampleRate)
+        putInt(28, sampleRate * ch * bits / 8)
+        putShort(32, ch * bits / 8)
+        putShort(34, bits)
+        putStr(36, "data")
+        putInt(40, dataLen)
+        pcm.copyInto(out, 44)
+        return out
+    }
+
+    override fun onRequestPermissionsResult(
+        requestCode: Int, permissions: Array<String>, grantResults: IntArray
+    ) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        if (requestCode == 1 && grantResults.isNotEmpty()
+            && grantResults[0] == PackageManager.PERMISSION_GRANTED) {
+            webView.reload()
+        }
+    }
+
+    override fun onDestroy() {
         recording = false
-        try {
-            recorder.stop()
-        } catch (e: Exception) { /* ignore */ }
-        recorder.reset()
-        val file = android.os.Environment.getExternalStorageDirectory()
-            .absolutePath + "/callbooth_tmp.m4a"
-        try {
-            val bytes = java.io.File(file).readBytes()
-            val b64 = Base64.encodeToString(bytes, Base64.NO_WRAP)
-            callJs("onRecChunk", b64)
-            callJs("onRecDone", "")
-        } catch (e: Exception) {
-            callJs("onRecDone", "ERR_READ")
-        } finally {
-            try { java.io.File(file).delete() } catch (_: Exception) {}
-        }
-    }
-
-    private fun callJs(fn: String, payload: String) {
-        val escaped = payload.replace("\\", "\\\\").replace("'", "\\'")
-        webView.evaluateJavascript(
-            "if(window.$fn)window.$fn('$escaped')", null
-        )
+        try { audioRecord?.release() } catch (_: Exception) {}
+        super.onDestroy()
     }
 
     override fun onBackPressed() {
